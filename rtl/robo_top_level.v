@@ -4,16 +4,18 @@
 // + HW-870 IR Sensor (maze end) + UART <-> ESP32
 //
 // UART Protocol (9600 baud, 8N1):
-//   ESP32 -> FPGA:  0x01=START, 0x02=STOP, 0x03=RETURN
-//   FPGA -> ESP32:  0xAA=MAZE_DONE, 0xBB=RUNNING, 0xCC=IDLE
+//   ESP32 -> FPGA:  0x01=START, 0x02=STOP, 0x03=RETURN,
+//                   0x07=TURN_R, 0x08=TURN_L, 0x09=TURN_180
+//   FPGA -> ESP32:  0xD1=MAZE_DONE, 0xD2=RUNNING, 0xD3=IDLE,
+//                   0xE0=FORWARD, 0xE1=TURN_R, 0xE2=TURN_L, 0xE3=TURN_180
 // =============================================================================
 module robo_top_level #(
-    parameter FRONT_THRESHOLD  = 16'd80,    // 8 cm
-    parameter SIDE_THRESHOLD   = 16'd80,    // 8 cm
+    parameter FRONT_THRESHOLD  = 16'd95,    // 8 cm
+    parameter SIDE_THRESHOLD   = 16'd120,    // 8 cm
 
     // Hardware timing for 300RPM Geared DC Motor @ 50MHz (override in simulation)
-    parameter TURN_90_CYCLES   = 32'd55_000_000,
-    parameter TURN_180_CYCLES  = 32'd110_000_000,
+    parameter TURN_90_CYCLES   = 32'd45_000_000,
+    parameter TURN_180_CYCLES  = 32'd90_000_000,
     parameter STOP_WAIT_CYCLES = 32'd50_000_000,
     parameter SENSOR_WARMUP    = 32'd1_500_000
 )(
@@ -55,20 +57,32 @@ module robo_top_level #(
 // =============================================================================
 
 // Per-motor speed trim (6-bit PWM, period=64)
-localparam SPEED_FULL_L     = 6'd12;
-localparam SPEED_FULL_R     = 6'd11;
-localparam SPEED_TURN_L     = 6'd12;
-localparam SPEED_TURN_R     = 6'd11;
+localparam SPEED_FULL_L     = 6'd29;
+localparam SPEED_FULL_R     = 6'd28;
+localparam SPEED_TURN_L     = 6'd20;
+localparam SPEED_TURN_R     = 6'd20;
 
 // UART command bytes
 localparam CMD_START_BYTE   = 8'h01;
 localparam CMD_STOP_BYTE    = 8'h02;
 localparam CMD_RETURN_BYTE  = 8'h03;
+localparam CMD_CAL_SET_L    = 8'h04;
+localparam CMD_CAL_SET_R    = 8'h05;
+localparam CMD_CAL_DRIVE    = 8'h06;
+localparam CMD_TURN_R_BYTE  = 8'h07;
+localparam CMD_TURN_L_BYTE  = 8'h08;
+localparam CMD_TURN_180_BYTE = 8'h09;
 
 // UART status bytes (bit0=1 for clean start-bit edge on noisy lines)
 localparam STATUS_MAZE_DONE = 8'hD1;
 localparam STATUS_RUNNING   = 8'hD2;
 localparam STATUS_IDLE      = 8'hD3;
+
+// Movement event bytes (FPGA -> ESP32)
+localparam EVT_FORWARD      = 8'hE0;
+localparam EVT_TURN_RIGHT   = 8'hE1;
+localparam EVT_TURN_LEFT    = 8'hE2;
+localparam EVT_TURN_180     = 8'hE3;
 
 // =============================================================================
 // INTERNAL SIGNALS
@@ -103,6 +117,9 @@ wire       tx_busy;
 reg cmd_start_pulse;
 reg cmd_stop_pulse;
 reg cmd_return_pulse;
+reg cmd_turn_right_pulse;
+reg cmd_turn_left_pulse;
+reg cmd_turn_180_pulse;
 
 // Pushbutton KEY[1] synchronizer for manual start
 reg key1_sync1, key1_sync2, key1_prev;
@@ -111,6 +128,28 @@ reg key1_sync1, key1_sync2, key1_prev;
 reg [3:0] prev_state;
 reg       status_pending;
 reg [7:0] status_byte;
+
+// Calibration registers
+reg [5:0]  cal_speed_l;
+reg [5:0]  cal_speed_r;
+reg        cmd_cal_drive_pulse;
+reg [1:0]  cmd_parse_state;
+localparam CP_IDLE   = 2'd0;
+localparam CP_WAIT_L = 2'd1;
+localparam CP_WAIT_R = 2'd2;
+
+// Dynamic speed wires (calibration overrides defaults)
+wire [5:0] speed_full_l_wire;
+wire [5:0] speed_full_r_wire;
+assign speed_full_l_wire = cal_speed_l;
+assign speed_full_r_wire = cal_speed_r;
+
+// Movement events from motor controller
+wire evt_forward, evt_turn_right, evt_turn_left, evt_turn_180;
+
+// Movement event UART sender
+reg        evt_pending;
+reg [7:0]  evt_byte;
 
 // =============================================================================
 // CLOCK DIVIDER: 50MHz -> ~80kHz (for PWM base clock)
@@ -183,17 +222,28 @@ uart_rx u_uart_rx(
 // =============================================================================
 always @(posedge CLOCK_50 or negedge reset) begin
     if (!reset) begin
-        cmd_start_pulse  <= 1'b0;
-        cmd_stop_pulse   <= 1'b0;
-        cmd_return_pulse <= 1'b0;
-        key1_sync1       <= 1'b1;
-        key1_sync2       <= 1'b1;
-        key1_prev        <= 1'b1;
+        cmd_start_pulse      <= 1'b0;
+        cmd_stop_pulse       <= 1'b0;
+        cmd_return_pulse     <= 1'b0;
+        cmd_cal_drive_pulse  <= 1'b0;
+        cmd_turn_right_pulse <= 1'b0;
+        cmd_turn_left_pulse  <= 1'b0;
+        cmd_turn_180_pulse   <= 1'b0;
+        key1_sync1           <= 1'b1;
+        key1_sync2          <= 1'b1;
+        key1_prev           <= 1'b1;
+        cmd_parse_state     <= CP_IDLE;
+        cal_speed_l         <= SPEED_FULL_L;  // Default to hardcoded values
+        cal_speed_r         <= SPEED_FULL_R;
     end else begin
         // Default: pulses last only one cycle
-        cmd_start_pulse  <= 1'b0;
-        cmd_stop_pulse   <= 1'b0;
-        cmd_return_pulse <= 1'b0;
+        cmd_start_pulse      <= 1'b0;
+        cmd_stop_pulse       <= 1'b0;
+        cmd_return_pulse     <= 1'b0;
+        cmd_cal_drive_pulse  <= 1'b0;
+        cmd_turn_right_pulse <= 1'b0;
+        cmd_turn_left_pulse  <= 1'b0;
+        cmd_turn_180_pulse   <= 1'b0;
 
         // Synchronize KEY[1] (active-low push button)
         key1_sync1 <= KEY[1];
@@ -205,13 +255,32 @@ always @(posedge CLOCK_50 or negedge reset) begin
             cmd_start_pulse <= 1'b1;
         end
 
-        // UART commands from ESP32
+        // UART commands from ESP32 (with multi-byte calibration support)
         if (rx_valid) begin
-            case (rx_data)
-                CMD_START_BYTE:  cmd_start_pulse  <= 1'b1;
-                CMD_STOP_BYTE:   cmd_stop_pulse   <= 1'b1;
-                CMD_RETURN_BYTE: cmd_return_pulse <= 1'b1;
-                default: ;  // Ignore unknown bytes
+            case (cmd_parse_state)
+                CP_IDLE: begin
+                    case (rx_data)
+                        CMD_START_BYTE:  cmd_start_pulse     <= 1'b1;
+                        CMD_STOP_BYTE:   cmd_stop_pulse      <= 1'b1;
+                        CMD_RETURN_BYTE: cmd_return_pulse    <= 1'b1;
+                        CMD_CAL_SET_L:   cmd_parse_state     <= CP_WAIT_L;
+                        CMD_CAL_SET_R:   cmd_parse_state     <= CP_WAIT_R;
+                        CMD_CAL_DRIVE:     cmd_cal_drive_pulse  <= 1'b1;
+                        CMD_TURN_R_BYTE:   cmd_turn_right_pulse <= 1'b1;
+                        CMD_TURN_L_BYTE:   cmd_turn_left_pulse  <= 1'b1;
+                        CMD_TURN_180_BYTE: cmd_turn_180_pulse   <= 1'b1;
+                        default: ;  // Ignore unknown bytes
+                    endcase
+                end
+                CP_WAIT_L: begin
+                    cal_speed_l     <= rx_data[5:0];
+                    cmd_parse_state <= CP_IDLE;
+                end
+                CP_WAIT_R: begin
+                    cal_speed_r     <= rx_data[5:0];
+                    cmd_parse_state <= CP_IDLE;
+                end
+                default: cmd_parse_state <= CP_IDLE;
             endcase
         end
     end
@@ -231,42 +300,50 @@ always @(posedge CLOCK_50 or negedge reset) begin
         tx_data        <= 8'd0;
         tx_start       <= 1'b0;
         heartbeat_cnt  <= 26'd0;
+        evt_pending    <= 1'b0;
+        evt_byte       <= 8'd0;
     end else begin
         tx_start <= 1'b0;  // Default: no transmit
 
-        // Periodic heartbeat timer (every 40ms) to ensure ESP32 stays synced
+        // Periodic heartbeat timer (every 10ms) to ensure ESP32 stays synced
+        // Sends 0xB0 | mc_state so ESP32 sees exact motor state (0xB0-0xBA)
         if (heartbeat_cnt >= HEARTBEAT_CYCLES) begin
             heartbeat_cnt  <= 26'd0;
             status_pending <= 1'b1;
-            case (mc_state)
-                4'd9:    status_byte <= STATUS_MAZE_DONE; // 0xAA
-                4'd8:    status_byte <= STATUS_IDLE;      // 0xCC
-                default: status_byte <= STATUS_RUNNING;   // 0xBB
-            endcase
+            status_byte    <= {4'hB, mc_state};
         end else begin
             heartbeat_cnt <= heartbeat_cnt + 26'd1;
         end
 
-        // Detect immediate state changes
+        // Detect immediate state changes — send for ALL transitions
         if (mc_state != prev_state) begin
-            prev_state    <= mc_state;
-            heartbeat_cnt <= 26'd0; // Reset heartbeat counter on transition
-
-            // Map state to status byte
-            case (mc_state)
-                4'd9:    begin status_byte <= STATUS_MAZE_DONE; status_pending <= 1'b1; end // S_MAZE_DONE (0xAA)
-                4'd0:    begin status_byte <= STATUS_RUNNING;   status_pending <= 1'b1; end // S_FORWARD   (0xBB)
-                4'd8:    begin status_byte <= STATUS_IDLE;      status_pending <= 1'b1; end // S_IDLE      (0xCC)
-                default: ;  // Don't send for intermediate turning states
-            endcase
+            prev_state     <= mc_state;
+            heartbeat_cnt  <= 26'd0;
+            status_byte    <= {4'hB, mc_state};
+            status_pending <= 1'b1;
         end
 
-        // Send pending status when UART TX is free
-        if (status_pending && !tx_busy) begin
-            tx_data        <= status_byte;
-            tx_start       <= 1'b1;
-            status_pending <= 1'b0;
+        // Send pending data when UART TX is free (events first, then status)
+        // Guard: !tx_start prevents double-send due to one-cycle tx_busy delay
+        if (!tx_busy && !tx_start) begin
+            if (evt_pending) begin
+                tx_data     <= evt_byte;
+                tx_start    <= 1'b1;
+                evt_pending <= 1'b0;
+            end else if (status_pending) begin
+                tx_data        <= status_byte;
+                tx_start       <= 1'b1;
+                status_pending <= 1'b0;
+            end
         end
+
+        // Capture movement events LAST — if an evt pulse fires on the same
+        // cycle the TX sender clears evt_pending, this assignment wins
+        // (last non-blocking write in the block takes priority in Verilog)
+        if (evt_forward)         begin evt_pending <= 1'b1; evt_byte <= EVT_FORWARD;    end
+        else if (evt_turn_right) begin evt_pending <= 1'b1; evt_byte <= EVT_TURN_RIGHT; end
+        else if (evt_turn_left)  begin evt_pending <= 1'b1; evt_byte <= EVT_TURN_LEFT;  end
+        else if (evt_turn_180)   begin evt_pending <= 1'b1; evt_byte <= EVT_TURN_180;   end
     end
 end
 
@@ -295,6 +372,14 @@ motor_controller #(
     .cmd_start       (cmd_start_pulse),
     .cmd_stop        (cmd_stop_pulse),
     .cmd_return      (cmd_return_pulse),
+    .cmd_cal_drive   (cmd_cal_drive_pulse),
+    .cmd_turn_right  (cmd_turn_right_pulse),
+    .cmd_turn_left   (cmd_turn_left_pulse),
+    .cmd_turn_180    (cmd_turn_180_pulse),
+    .speed_full_l_in (speed_full_l_wire),
+    .speed_full_r_in (speed_full_r_wire),
+    .speed_turn_l_in (SPEED_TURN_L),
+    .speed_turn_r_in (SPEED_TURN_R),
     .duty_left       (duty_left),
     .duty_right      (duty_right),
     .dir_left_fwd    (dir_left_fwd),
@@ -302,7 +387,11 @@ motor_controller #(
     .dir_right_fwd   (dir_right_fwd),
     .dir_right_bwd   (dir_right_bwd),
     .state_out       (mc_state),
-    .maze_done       (maze_done)
+    .maze_done       (maze_done),
+    .evt_forward     (evt_forward),
+    .evt_turn_right  (evt_turn_right),
+    .evt_turn_left   (evt_turn_left),
+    .evt_turn_180    (evt_turn_180)
 );
 
 // =============================================================================

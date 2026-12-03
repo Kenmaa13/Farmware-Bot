@@ -46,7 +46,8 @@ module motor_controller #(
     // IR sensor polarity: 1 = active LOW (LOW = black detected)
     //                     0 = active HIGH (HIGH = black detected)
     parameter IR_ACTIVE_LOW       = 0,
-    parameter IR_DEBOUNCE_CYCLES  = 32'd50      // 1us @ 50MHz
+    parameter IR_DEBOUNCE_CYCLES  = 32'd50,     // 1us @ 50MHz
+    parameter CAL_DRIVE_CYCLES    = 32'd150_000_000  // 3s @ 50MHz
 )(
     input  wire        clk,
     input  wire        reset,           // Active LOW
@@ -63,6 +64,16 @@ module motor_controller #(
     input  wire        cmd_start,
     input  wire        cmd_stop,
     input  wire        cmd_return,
+    input  wire        cmd_cal_drive,
+    input  wire        cmd_turn_right,
+    input  wire        cmd_turn_left,
+    input  wire        cmd_turn_180,
+
+    // Dynamic speed inputs (from calibration or defaults)
+    input  wire [5:0]  speed_full_l_in,
+    input  wire [5:0]  speed_full_r_in,
+    input  wire [5:0]  speed_turn_l_in,
+    input  wire [5:0]  speed_turn_r_in,
 
     // Motor duty outputs
     output reg  [5:0]  duty_left,
@@ -76,7 +87,13 @@ module motor_controller #(
 
     // Status outputs
     output reg  [3:0]  state_out,
-    output reg         maze_done        // HIGH when in S_MAZE_DONE
+    output reg         maze_done,       // HIGH when in S_MAZE_DONE
+
+    // Movement event pulses (one cycle each, for path tracking)
+    output reg         evt_forward,
+    output reg         evt_turn_right,
+    output reg         evt_turn_left,
+    output reg         evt_turn_180
 );
 
 // =============================================================================
@@ -92,7 +109,8 @@ localparam [3:0]
     S_WAIT_180   = 4'd6,
     S_RESUME     = 4'd7,
     S_IDLE       = 4'd8,
-    S_MAZE_DONE  = 4'd9;
+    S_MAZE_DONE  = 4'd9,
+    S_CAL_DRIVE  = 4'd10;
 
 reg [3:0]  state;
 reg [31:0] timer;
@@ -104,6 +122,7 @@ reg        sensors_valid;
 // Side wall latches
 reg wall_left_latch;
 reg wall_right_latch;
+reg manual_mode;
 
 // Live threshold comparisons
 wire wall_front = (dist_front < FRONT_THRESHOLD);
@@ -150,6 +169,7 @@ always @(posedge clk or negedge reset) begin
         sensors_valid    <= 1'b0;
         wall_left_latch  <= 1'b0;
         wall_right_latch <= 1'b0;
+        manual_mode      <= 1'b0;
         maze_done        <= 1'b0;
     end else begin
 
@@ -174,7 +194,7 @@ always @(posedge clk or negedge reset) begin
         // ------------------------------------------------------------------
         // GLOBAL IR DETECTION: Black detected in ANY active running state -> S_MAZE_DONE
         // ------------------------------------------------------------------
-        else if (ir_debounced && (state != S_IDLE) && (state != S_MAZE_DONE)) begin
+        else if (ir_debounced && (state != S_IDLE) && (state != S_MAZE_DONE) && (state != S_CAL_DRIVE)) begin
             state     <= S_MAZE_DONE;
             timer     <= 32'd0;
             maze_done <= 1'b1;
@@ -186,10 +206,25 @@ always @(posedge clk or negedge reset) begin
                 // IDLE: Motors off, wait for START command
                 // ------------------------------------------------------------
                 S_IDLE: begin
-                    timer     <= 32'd0;
-                    maze_done <= 1'b0;
+                    timer       <= 32'd0;
+                    maze_done   <= 1'b0;
+                    manual_mode <= 1'b0;
                     if (cmd_start)
                         state <= S_FORWARD;
+                    else if (cmd_cal_drive)
+                        state <= S_CAL_DRIVE;
+                    else if (cmd_turn_right) begin
+                        state       <= S_TURN_RIGHT;
+                        manual_mode <= 1'b1;
+                    end
+                    else if (cmd_turn_left) begin
+                        state       <= S_TURN_LEFT;
+                        manual_mode <= 1'b1;
+                    end
+                    else if (cmd_turn_180) begin
+                        state       <= S_WAIT_180;
+                        manual_mode <= 1'b1;
+                    end
                 end
 
                 // ------------------------------------------------------------
@@ -277,7 +312,10 @@ always @(posedge clk or negedge reset) begin
                 // RESUME: Short forward burst to clear turn geometry
                 // ------------------------------------------------------------
                 S_RESUME: begin
-                    if (timer >= STOP_WAIT_CYCLES) begin
+                    if (manual_mode) begin
+                        timer <= 32'd0;
+                        state <= S_IDLE;
+                    end else if (timer >= STOP_WAIT_CYCLES) begin
                         timer <= 32'd0;
                         state <= S_FORWARD;
                     end else
@@ -296,8 +334,57 @@ always @(posedge clk or negedge reset) begin
                     end
                 end
 
+                // ------------------------------------------------------------
+                // CAL_DRIVE: Forward for CAL_DRIVE_CYCLES, then back to IDLE
+                // ------------------------------------------------------------
+                S_CAL_DRIVE: begin
+                    if (timer >= CAL_DRIVE_CYCLES) begin
+                        timer <= 32'd0;
+                        state <= S_IDLE;
+                    end else
+                        timer <= timer + 32'd1;
+                end
+
                 default: state <= S_IDLE;
             endcase
+        end
+    end
+end
+
+// =============================================================================
+// MOVEMENT EVENT GENERATION — one-cycle pulses on state transitions
+// =============================================================================
+reg [3:0] prev_state_mc;
+
+always @(posedge clk or negedge reset) begin
+    if (!reset) begin
+        prev_state_mc  <= S_IDLE;
+        evt_forward    <= 1'b0;
+        evt_turn_right <= 1'b0;
+        evt_turn_left  <= 1'b0;
+        evt_turn_180   <= 1'b0;
+    end else begin
+        prev_state_mc  <= state;
+        // Default: clear all event pulses
+        evt_forward    <= 1'b0;
+        evt_turn_right <= 1'b0;
+        evt_turn_left  <= 1'b0;
+        evt_turn_180   <= 1'b0;
+
+        // Detect state transitions and fire appropriate events
+        if (state != prev_state_mc) begin
+            // Forward event: robot started moving forward
+            if (state == S_FORWARD)
+                evt_forward <= 1'b1;
+            // Turn events: turn just completed (entering S_RESUME)
+            if (state == S_RESUME) begin
+                case (prev_state_mc)
+                    S_TURN_RIGHT: evt_turn_right <= 1'b1;
+                    S_TURN_LEFT:  evt_turn_left  <= 1'b1;
+                    S_TURN_180:   evt_turn_180   <= 1'b1;
+                    default: ;
+                endcase
+            end
         end
     end
 end
@@ -317,9 +404,9 @@ always @(*) begin
 
     case (state)
 
-        S_FORWARD, S_RESUME: begin
-            duty_left     = SPEED_FULL_L;
-            duty_right    = SPEED_FULL_R;
+        S_FORWARD, S_RESUME, S_CAL_DRIVE: begin
+            duty_left     = speed_full_l_in;
+            duty_right    = speed_full_r_in;
             dir_left_fwd  = 1'b1;
             dir_left_bwd  = 1'b0;
             dir_right_fwd = 1'b1;
@@ -336,8 +423,8 @@ always @(*) begin
         end
 
         S_TURN_RIGHT: begin
-            duty_left     = SPEED_TURN_L;
-            duty_right    = SPEED_TURN_R;
+            duty_left     = speed_turn_l_in;
+            duty_right    = speed_turn_r_in;
             dir_left_fwd  = 1'b1;   // Left forward
             dir_left_bwd  = 1'b0;
             dir_right_fwd = 1'b0;
@@ -345,8 +432,8 @@ always @(*) begin
         end
 
         S_TURN_LEFT: begin
-            duty_left     = SPEED_TURN_L;
-            duty_right    = SPEED_TURN_R;
+            duty_left     = speed_turn_l_in;
+            duty_right    = speed_turn_r_in;
             dir_left_fwd  = 1'b0;
             dir_left_bwd  = 1'b1;   // Left backward
             dir_right_fwd = 1'b1;   // Right forward -> counter-clockwise
@@ -354,8 +441,8 @@ always @(*) begin
         end
 
         S_TURN_180: begin
-            duty_left     = SPEED_TURN_L;
-            duty_right    = SPEED_TURN_R;
+            duty_left     = speed_turn_l_in;
+            duty_right    = speed_turn_r_in;
             dir_left_fwd  = 1'b1;   // Same spin as TURN_RIGHT
             dir_left_bwd  = 1'b0;
             dir_right_fwd = 1'b0;
